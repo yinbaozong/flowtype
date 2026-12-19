@@ -445,6 +445,19 @@ select {
   background: #fff0ee;
 }
 
+.history-row__mark--warning {
+  color: #86530b;
+  background: #fff4dd;
+}
+
+.history-row__draft {
+  margin: 0 0 6px;
+  font-size: 12px;
+}
+
+.history-row__draft summary { cursor: pointer; }
+.history-row__draft p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .history-row__main {
   min-width: 0;
 }
@@ -849,6 +862,8 @@ select {
 .flow-bar--error .waveform i {
   background: #d85a4a;
 }
+
+.flow-bar--warning .waveform i { background: #d9a753; }
 
 .overlay-document,
 .overlay-document body,

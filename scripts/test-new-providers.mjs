@@ -46,9 +46,43 @@ session.finish(); assert.equal(peer.sent.at(-1)[1] & 2, 2)
 peer.emit('close'); assert.equal(updates.at(-1).canRetry, true)
 session.retry(); const retry = sockets.at(-1); retry.emit('open')
 retry.emit('message', frame({ result: { text: '你好世界', utterances: [{ text: '你好世界', definite: true }] } }, true))
-assert.equal(inserted.join(''), '你好世界')
+assert.equal(inserted.join(''), '你好', 'retried text is saved, never inserted again')
+assert.equal(updates.at(-1).text, '你好世界')
 assert.equal(updates.at(-1).phase, 'done')
 session.dispose()
+
+for (const [before, after, seconds, safeBoundary] of [
+  ['你好。', '你好，', 30, true],
+  ['在这里。', '再这里。', 60, true],
+  ['一百个。', '100 个。', 300, true],
+  ['你好。', '您好，', 30, false]
+]) {
+  const states = [], writes = []
+  const live = new VolcanoSession({ volcanoApiKey: 'fake', language: 'auto' }, value => states.push(value), value => writes.push(value))
+  live.connect()
+  const socket = sockets.at(-1)
+  socket.emit('open')
+  const pcm = new Uint8Array(640)
+  for (let i = 0; i < seconds * 50; i++) live.append(pcm)
+  const audioBytes = socket.sent.slice(1).reduce((total, chunk) => total + gunzipSync(chunk.subarray(8)).length, 0)
+  assert.equal(audioBytes, seconds * 32000)
+  const utterance = (text, start_time, end_time) => ({ text, definite: true, start_time, end_time })
+  socket.emit('message', frame({ result: { text: before, utterances: [utterance(before, 0, 900)] } }))
+  const updated = { result: { text: after + '明天见。', utterances: [
+    utterance(after, 0, safeBoundary ? 900 : 950), utterance('明天见。', 1000, 1600)
+  ] } }
+  socket.emit('message', frame(updated))
+  socket.emit('message', frame(updated))
+  assert.deepEqual(writes, [before], 'a conflicting interim result cannot change the input')
+  live.finish()
+  socket.emit('message', frame(updated, true))
+  socket.emit('message', frame(updated, true))
+  assert.deepEqual(writes, safeBoundary ? [before, '明天见。'] : [before])
+  assert.equal(states.at(-1).text, after + '明天见。', 'the final transcript is saved in full')
+  assert.equal(states.at(-1).phase, 'done')
+  assert.equal(states.at(-1).savedOnly, true)
+  live.dispose()
+}
 mock.timers.enable({ apis: ['setTimeout', 'Date'] })
 try {
   const states = []

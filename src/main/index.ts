@@ -80,8 +80,6 @@ let mainWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
 let captureWindow: BrowserWindow | null = null
 let captureReady = false
-let microphoneReady = false
-let firstPcmSession = ''
 let captureSuspended = false
 let pendingCaptureStart: { type: string; id: string } | null = null
 let liveSession: RealtimeSession | BatchSession | VolcanoSession | null = null
@@ -89,6 +87,9 @@ interface DictationRun {
   session: RealtimeSession | BatchSession | VolcanoSession
   finishInput(): Promise<void>
   captureStarted?: boolean
+  pcmBytes?: number
+  soundSeen?: boolean
+  captureLogged?: boolean
   update?: LiveUpdate
   stopTimer?: NodeJS.Timeout
 }
@@ -294,7 +295,7 @@ function createCaptureWindows(): void {
     preload: join(__dirname, '../preload/index.mjs'), sandbox: false, backgroundThrottling: false
   } })
   loadWindow(captureWindow, '#capture')
-  captureWindow.webContents.on('did-start-loading', () => { captureReady = false; microphoneReady = false })
+  captureWindow.webContents.on('did-start-loading', () => { captureReady = false })
   captureWindow.webContents.on('render-process-gone', () => {
     if (recording) stopRecording()
     liveSession?.finish()
@@ -780,7 +781,7 @@ function startRecording(targetHwnd = 0, targetFocusHwnd = 0): void {
   pasteTargetExpected = true
   pasteTargetHwnd = targetHwnd
   pasteTargetFocusHwnd = targetFocusHwnd
-  setOverlayState({ mode: microphoneReady ? 'recording' : 'preparing', startedAt: Date.now(), message: microphoneReady ? '正在聆听' : '正在准备麦克风' })
+  setOverlayState({ mode: 'preparing', startedAt: Date.now(), message: '正在准备麦克风' })
   startLiveSession(targetHwnd, targetFocusHwnd)
   maximumRecordingTimer = setTimeout(() => { logRuntime('recording-limit', '30 minutes'); stopRecording() }, 30 * 60_000)
   broadcastState()
@@ -812,6 +813,7 @@ function startLiveSession(targetHwnd: number, targetFocusHwnd: number): void {
     if (update.phase !== previousPhase) { previousPhase = update.phase; logRuntime('live-phase', `${update.id} ${update.phase}`) }
     if (instance.ended && releasedAt === undefined) releasedAt = Date.now()
     if (update.phase === 'failed') acceptingInput = false
+    const noSpeech = update.phase === 'failed' && /^(未识别到语音|未检测到可识别的语音|No speech recognized|Volcano ASR error 45000002$)/.test(update.error || '')
     if (!firstText && (update.text || update.draft)) { firstText = true; logRuntime('live-first-text-ms', String(Date.now() - instance.startedAt)) }
     if ((update.text || update.draft || update.phase === 'failed' || update.phase === 'done') && (!item || item.text !== update.text || Date.now() - lastWrite > 1000 || update.phase === 'done' || update.phase === 'failed')) {
       if (!item) {
@@ -822,6 +824,8 @@ function startLiveSession(targetHwnd: number, targetFocusHwnd: number): void {
       item.text = update.text
       item.draft = update.draft
       item.partial = update.phase !== 'done'
+      item.savedOnly = update.savedOnly || undefined
+      item.noSpeech = noSpeech || undefined
       item.durationMs = instance.ended ? instance.durationMs : Date.now() - instance.startedAt
       item.status = update.text || update.draft ? 'success' : 'error'
       item.error = update.error || inputFailure
@@ -831,13 +835,23 @@ function startLiveSession(targetHwnd: number, targetFocusHwnd: number): void {
       broadcastState()
     }
     if (update.phase === 'done' || (update.phase === 'failed' && instance.ended)) {
+      if (!run.captureLogged) {
+        run.captureLogged = true
+        logRuntime('capture-summary', `${instance.id} pcmMs=${Math.round((run.pcmBytes || 0) / 32)} sound=${Boolean(run.soundSeen)}`)
+      }
       if (releasedAt !== undefined) logRuntime('live-finalization-ms', `${instance.id} ${Date.now() - releasedAt}`)
-      if (current) setOverlayState({ mode: update.phase === 'done' ? 'success' : 'error', message: update.error })
-      if (current && update.phase === 'done') liveHideTimer = setTimeout(() => {
-        if (liveSession === instance) { liveUpdate = null; setOverlayState({ mode: 'idle' }) }
-      }, 2000)
+      if (current) {
+        const mode = noSpeech || update.savedOnly || (update.phase === 'failed' && (update.text || update.draft))
+          ? 'warning' : update.phase === 'done' ? 'success' : 'error'
+        const terminal = { mode, message: update.error } satisfies OverlayState
+        setOverlayState(terminal)
+        if (liveHideTimer) clearTimeout(liveHideTimer)
+        liveHideTimer = setTimeout(() => {
+          if (liveSession === instance && overlayState === terminal) setOverlayState({ mode: 'idle' })
+        }, 2400)
+      }
       void turn.finish().then(() => {
-        if (update.phase === 'done' || liveSession !== instance) {
+        if (!update.canRetry || liveSession !== instance) {
           if (run.stopTimer) clearTimeout(run.stopTimer)
           liveSessions.delete(instance.id)
           instance.dispose()
@@ -1412,15 +1426,11 @@ async function exportHistory(): Promise<{ canceled: boolean; path?: string; coun
 }
 
 function registerIpc(): void {
-  ipcMain.on('live:capture-status', (event, ready: boolean) => {
-    if (event.sender === captureWindow?.webContents) microphoneReady = Boolean(ready)
-  })
   ipcMain.on('live:capture-started', (event, id: string) => {
     const run = liveSessions.get(id)
     if (event.sender !== captureWindow?.webContents || !run) return
     run.captureStarted = true
     logRuntime('capture-key-to-start-ms', `${id} ${Date.now() - run.session.startedAt}`)
-    if (liveSession?.id === id && recording) setOverlayState({ mode: 'recording', startedAt: run.session.startedAt })
   })
   ipcMain.on('live:capture-ready', event => {
     if (event.sender !== captureWindow?.webContents) return
@@ -1432,8 +1442,22 @@ function registerIpc(): void {
   })
   ipcMain.on('live:pcm', (event, id: string, pcm: Uint8Array) => {
     const run = liveSessions.get(id)
-    if (event.sender === captureWindow?.webContents && run) {
-      if (firstPcmSession !== id) { firstPcmSession = id; logRuntime('capture-key-to-first-pcm-ms', `${id} ${Date.now() - run.session.startedAt}`) }
+    if (event.sender === captureWindow?.webContents && run && !run.session.ended
+      && pcm instanceof Uint8Array && pcm.length > 0 && pcm.length <= 32_000 && pcm.length % 2 === 0) {
+      if (!run.pcmBytes) {
+        logRuntime('capture-key-to-first-pcm-ms', `${id} ${Date.now() - run.session.startedAt}`)
+        if (liveSession?.id === id && recording) setOverlayState({ mode: 'recording', startedAt: run.session.startedAt })
+      }
+      run.pcmBytes = (run.pcmBytes || 0) + pcm.length
+      if (!run.soundSeen) {
+        const samples = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength)
+        let energy = 0
+        for (let i = 0; i < samples.byteLength; i += 2) energy += samples.getInt16(i, true) ** 2
+        if (energy >= (samples.byteLength / 2) * 200 ** 2) {
+          run.soundSeen = true
+          logRuntime('capture-key-to-first-signal-ms', `${id} ${Date.now() - run.session.startedAt}`)
+        }
+      }
       run.session.append(pcm)
     }
   })
@@ -1447,7 +1471,12 @@ function registerIpc(): void {
       }
     }
   })
-  ipcMain.handle('live:retry', () => liveSession?.retry())
+  ipcMain.handle('live:retry', () => {
+    if (!liveUpdate?.canRetry || liveSession?.id !== liveUpdate.id) return
+    if (liveHideTimer) clearTimeout(liveHideTimer)
+    setOverlayState({ mode: 'processing', message: '正在重试识别' })
+    liveSession.retry()
+  })
   ipcMain.handle('live:dismiss', () => {
     cancelRecording()
   })

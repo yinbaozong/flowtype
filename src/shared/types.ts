@@ -38,6 +38,8 @@ export interface PublicSettings extends AppSettings {
 }
 
 export interface HistoryItem {
+  savedOnly?: boolean
+  noSpeech?: boolean
   model?: string
   partial?: boolean
   draft?: string
@@ -67,7 +69,7 @@ export interface TranscribeRequest {
 }
 
 export interface OverlayState {
-  mode: 'idle' | 'preparing' | 'recording' | 'processing' | 'success' | 'error'
+  mode: 'idle' | 'preparing' | 'recording' | 'processing' | 'success' | 'warning' | 'error'
   startedAt?: number
   message?: string
 }

@@ -106,27 +106,39 @@ function HistoryRow({
   uiLanguage: UiLanguage
   canRetry?: boolean
 }): React.JSX.Element {
+  const en = uiLanguage === 'en'
+  const noSpeech = item.noSpeech ?? /^(未识别到语音|未检测到可识别的语音|No speech recognized|Volcano ASR error 45000002$)/.test(item.error || '')
+  const warning = noSpeech || item.savedOnly || (item.partial && Boolean(item.text || item.draft))
+  const copyFinalLabel = en ? 'Copy complete transcript' : '复制完整识别结果'
+  const copyDraftLabel = en ? 'Copy draft' : '复制未定稿'
   return (
     <article className="history-row">
-      <div className={`history-row__mark ${item.status === 'error' ? 'history-row__mark--error' : ''}`}>
-        {item.status === 'error' ? <X size={16} /> : <Mic2 size={16} />}
+      <div className={`history-row__mark ${warning ? 'history-row__mark--warning' : item.status === 'error' ? 'history-row__mark--error' : ''}`}>
+        {item.status === 'error' && !warning ? <X size={16} /> : <Mic2 size={16} />}
       </div>
       <div className="history-row__main">
-        <p>{item.status === 'error' ? item.error : item.text || item.draft}</p>
-        {item.status === 'success' && item.error ? <small>{item.error}</small> : null}
+        {item.text ? <p>{item.partial && <strong>{en ? 'Confirmed: ' : '已定稿：'}</strong>}{item.text}</p> : null}
+        {item.draft ? <details className="history-row__draft">
+          <summary>{en ? 'Unconfirmed draft' : '未定稿草稿'}</summary>
+          <p>{item.draft}</p>
+          <button className="secondary-button" onClick={() => window.flowApi.copyText(item.draft!)}>{copyDraftLabel}</button>
+        </details> : null}
+        {item.error && !noSpeech ? <small>{item.error}</small> : null}
+        {item.savedOnly ? <small>{en ? 'The full result is saved here and may differ from the text inserted.' : '完整结果已保存，可能与已输入文字不同。'}</small> : null}
         <div className="history-row__meta">
           <span>{new Date(item.createdAt).toLocaleString(localeTag(uiLanguage), { hour12: false })}</span>
           <span>{formatDuration(item.durationMs, t)}</span>
           <span>{providerName(item.provider, t)}</span>
-          {item.partial ? <span>{uiLanguage === 'en' ? 'Partial / unfinished' : '部分完成／未定稿'}</span> : null}
+          {noSpeech ? <span>{en ? 'No speech detected' : '未检测到语音'}</span>
+            : item.partial && (item.text || item.draft) ? <span>{en ? 'Partial / unfinished' : '部分完成／未定稿'}</span> : null}
         </div>
       </div>
       {canRetry ? <>
         <button className="secondary-button" title={uiLanguage === 'en' ? 'Retry once' : '重试一次'} onClick={() => void window.flowApi.retryLive()}>{uiLanguage === 'en' ? 'Retry once' : '重试一次'}</button>
         <button className="secondary-button" title={uiLanguage === 'en' ? 'Dismiss' : '放弃'} onClick={() => void window.flowApi.dismissLive()}>{uiLanguage === 'en' ? 'Dismiss' : '放弃'}</button>
       </> : null}
-      {item.status === 'success' ? (
-        <button className="icon-button" title={t('copy')} onClick={() => window.flowApi.copyText(item.text)}>
+      {item.text ? (
+        <button className="icon-button" title={item.partial ? t('copy') : copyFinalLabel} onClick={() => window.flowApi.copyText(item.text)}>
           <Copy size={16} />
         </button>
       ) : null}
@@ -265,7 +277,7 @@ function HistoryPage({ state, t, uiLanguage }: { state: AppState; t: Translator;
   const [query, setQuery] = useState('')
   const [exportNotice, setExportNotice] = useState('')
   const filtered = state.history.filter((item) =>
-    `${item.text} ${item.error ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())
+    `${item.text} ${item.draft ?? ''} ${item.error ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())
   )
   return (
     <div className="page">

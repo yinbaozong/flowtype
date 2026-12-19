@@ -44,6 +44,8 @@ export function decodeVolcano(frame: Buffer): { payload: any; final: boolean } {
   return { payload: JSON.parse(body.toString('utf8')), final: Boolean(flags & 2) }
 }
 
+type VolcanoUtterance = { text: string; definite?: boolean; start_time?: number; end_time?: number }
+
 export class VolcanoSession {
   readonly id = randomUUID()
   readonly startedAt = Date.now()
@@ -57,6 +59,10 @@ export class VolcanoSession {
   private generation = 0
   private phase: LiveUpdate['phase'] = 'connecting'
   private draft = ''
+  private emitted = ''
+  private boundary?: { count: number; start: number; end: number }
+  private revised = false
+  private savedOnly = false
   private error = ''
   private retried = false
   private disposed = false
@@ -99,16 +105,40 @@ export class VolcanoSession {
       try {
         const { payload, final } = decodeVolcano(Buffer.from(raw as Buffer))
         const result = payload.result || {}
-        const complete = final ? String(result.text || this.text) : (result.utterances || []).filter((item: any) => item.definite).map((item: any) => item.text || '').join('')
-        if (complete.startsWith(this.text)) {
-          const delta = complete.slice(this.text.length)
-          this.text = complete
-          if (delta) this.sentence(delta)
-        } else if (!this.text.startsWith(complete) || final) { this.fail('豆包修订了已输出文字，请在历史中核对。'); return }
-        this.draft = String(result.text || '').slice(this.text.length)
+        const parts: VolcanoUtterance[] = Array.isArray(result.utterances)
+          ? result.utterances.filter((part: VolcanoUtterance) => part && typeof part.text === 'string') : []
+        const unstable = parts.findIndex(part => !part.definite)
+        const stable = unstable < 0 ? parts : parts.slice(0, unstable)
+        const confirmed = stable.map(part => part.text).join('')
+        const full = typeof result.text === 'string' ? result.text : ''
+        const transcript = full.trim() ? full : parts.map(part => part.text).join('')
         if (final) {
-          if (!this.text.trim()) { this.fail('未识别到语音 / No speech recognized'); return }
+          // Without a final transcript, keep the prior draft as unconfirmed rather than promoting it.
+          if (!transcript.trim() && this.draft.trim()) {
+            this.fail('豆包未返回最终文字，已保留草稿。 / Final text missing; draft saved')
+            return
+          }
+          const complete = transcript.trim() ? transcript : this.emitted
+          if (!complete.trim()) { this.fail('未识别到语音 / No speech recognized'); return }
+          const suffix = this.finalSuffix(complete, parts, stable.length)
+          this.savedOnly = (this.retried && complete !== this.emitted) || !complete.startsWith(this.emitted)
+          if (!this.retried && suffix) this.sentence(suffix)
+          this.text = complete
           this.phase = 'done'; this.audio = []; this.draft = ''; clearTimeout(this.timer); socket.close()
+        } else {
+          if (confirmed.startsWith(this.emitted) && confirmed.length > this.emitted.length && !this.revised && !this.retried) {
+            const delta = confirmed.slice(this.emitted.length)
+            this.emitted = confirmed
+            this.text = confirmed
+            const last = stable.at(-1)
+            this.boundary = last && typeof last.start_time === 'number' && typeof last.end_time === 'number'
+              && last.start_time >= 0 && last.end_time > last.start_time
+              ? { count: stable.length, start: last.start_time, end: last.end_time } : undefined
+            this.sentence(delta)
+          } else if (confirmed && !confirmed.startsWith(this.emitted) && !this.emitted.startsWith(confirmed)) {
+            this.revised = true
+          }
+          if (transcript) this.draft = transcript.startsWith(this.text) ? transcript.slice(this.text.length) : transcript
         }
         this.emit()
       } catch (error) { this.fail(error instanceof Error ? error.message : 'Invalid Volcano response') }
@@ -144,6 +174,16 @@ export class VolcanoSession {
     this.disposed = true; ++this.generation; clearTimeout(this.timer); clearTimeout(this.pump)
     this.socket?.terminate(); this.audio = []
   }
+  private finalSuffix(full: string, parts: VolcanoUtterance[], stableCount: number): string {
+    if (full.startsWith(this.emitted)) return full.slice(this.emitted.length)
+    const boundary = this.boundary
+    if (!boundary || stableCount < boundary.count || parts.map(part => part.text).join('') !== full) return ''
+    const last = parts[boundary.count - 1]
+    const next = parts[boundary.count]
+    if (last.start_time !== boundary.start || last.end_time !== boundary.end
+      || !next || typeof next.start_time !== 'number' || next.start_time < boundary.end) return ''
+    return parts.slice(boundary.count).map(part => part.text).join('')
+  }
   private flush(): void {
     if (this.pump || this.phase === 'connecting' || this.phase === 'failed' || this.phase === 'done' || this.disposed) return
     let remaining = this.pendingBytes
@@ -170,7 +210,7 @@ export class VolcanoSession {
     this.socket?.terminate(); if (this.retried) this.audio = []; this.emit()
   }
   private emit(): void {
-    if (!this.disposed) this.update({ id: this.id, text: this.text, draft: this.draft, phase: this.phase, error: this.error,
+    if (!this.disposed) this.update({ id: this.id, text: this.text, draft: this.draft, phase: this.phase, error: this.error, savedOnly: this.savedOnly,
       canRetry: this.ended && this.phase === 'failed' && !this.retried && this.audio.length > 0 })
   }
 }

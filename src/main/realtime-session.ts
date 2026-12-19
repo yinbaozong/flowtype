@@ -8,6 +8,7 @@ export interface LiveUpdate {
   draft: string
   phase: 'connecting' | 'listening' | 'finishing' | 'failed' | 'done'
   error?: string
+  savedOnly?: boolean
   canRetry: boolean
 }
 

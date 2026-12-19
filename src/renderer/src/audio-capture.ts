@@ -11,7 +11,7 @@ class PcmCapture extends AudioWorkletProcessor {
     super(); this.id = null; this.chunk = []; this.sum = 0; this.count = 0; this.position = 0;
     this.port.onmessage = ({data}) => {
       if (data.type === 'start') {
-        this.id = data.id; this.chunk = []; this.sum = 0; this.count = 0; this.position = 0;
+        this.id = data.id; this.chunk = []; this.sum = 0; this.count = 0; this.position = 0; this.frameSize = 80;
         this.port.postMessage({ started: this.id });
       } else if (data.type === 'stop' && this.id === data.id) {
         this.flush(); this.id = null; this.port.postMessage({ done: data.id });
@@ -27,7 +27,7 @@ class PcmCapture extends AudioWorkletProcessor {
         this.position -= sampleRate;
         this.chunk.push(Math.round(Math.max(-1, Math.min(1, this.sum / this.count)) * 32767));
         this.sum = 0; this.count = 0;
-        if (this.chunk.length === 320) this.flush();
+        if (this.chunk.length === this.frameSize) { this.flush(); this.frameSize = 320; }
       }
     }
     return true;
@@ -43,6 +43,7 @@ export class AudioCapture {
   private processorLoading: Promise<void> | null = null
   private preparation: Promise<void> | null = null
   private generation = 0
+  private processorGeneration = 0
   private active: string | null = null
   private stopped: (() => void) | null = null
   constructor(private hooks: CaptureHooks) {}
@@ -50,7 +51,7 @@ export class AudioCapture {
   preload(): Promise<void> {
     if (this.context?.state !== 'closed' && this.node) return Promise.resolve()
     if (this.processorLoading) return this.processorLoading
-    const generation = this.generation
+    const generation = this.processorGeneration
     const load = this.createProcessor(generation)
     this.processorLoading = load
     void load.finally(() => { if (this.processorLoading === load) this.processorLoading = null }).catch(() => undefined)
@@ -62,7 +63,7 @@ export class AudioCapture {
     try {
       const url = URL.createObjectURL(new Blob([processorSource], { type: 'text/javascript' }))
       try { await context.audioWorklet.addModule(url) } finally { URL.revokeObjectURL(url) }
-      if (generation !== this.generation) throw new Error('Audio preparation canceled')
+      if (generation !== this.processorGeneration) throw new Error('Audio preparation canceled')
       const node = new AudioWorkletNode(context, 'pcm-capture')
       node.port.onmessage = event => {
         if (event.data.started && event.data.started === this.active) this.hooks.started(event.data.started)
@@ -78,7 +79,7 @@ export class AudioCapture {
       gain.gain.value = 0
       node.connect(gain).connect(context.destination)
       await context.resume()
-      if (generation !== this.generation) throw new Error('Audio preparation canceled')
+      if (generation !== this.processorGeneration) throw new Error('Audio preparation canceled')
       this.context = context; this.node = node
     } catch (error) { await context.close().catch(() => undefined); throw error }
   }
@@ -108,7 +109,8 @@ export class AudioCapture {
     let expired = false
     let timer = 0
     let stream: MediaStream | null = null
-    let context: AudioContext | null = null
+    const processor = this.preload()
+    void processor.catch(() => undefined)
     try {
       stream = await Promise.race([
         navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }).then(value => {
@@ -118,28 +120,30 @@ export class AudioCapture {
         new Promise<never>((_resolve, reject) => { timer = window.setTimeout(() => { expired = true; reject(new Error('麦克风启动超时 / Microphone timed out')) }, 8000) })
       ])
       stream.getAudioTracks().forEach(track => { track.enabled = false })
-      await this.preload()
-      context = this.context
+      await processor
+      const context = this.context
       if (generation !== this.generation) throw new Error('Microphone preparation canceled')
       if (!context || !this.node) throw new Error('Audio processor unavailable')
       this.source = context.createMediaStreamSource(stream)
       this.source.connect(this.node)
-      await context.resume()
+      if (context.state !== 'running') await context.resume()
       if (generation !== this.generation) throw new Error('Microphone preparation canceled')
       this.stream = stream
       this.hooks.ready(true)
     } catch (error) {
       stream?.getTracks().forEach(track => track.stop())
-      await context?.close().catch(() => undefined)
       this.hooks.ready(false)
       throw error
     } finally { clearTimeout(timer) }
   }
 
-  async start(id: string): Promise<void> {
+  async start(id: string, shouldStart = (): boolean => true): Promise<void> {
+    if (!shouldStart()) return
     await this.prepare()
+    if (!shouldStart()) return
     if (!this.node || !this.context || !this.stream) throw new Error('Microphone unavailable')
-    await this.context.resume()
+    if (this.context.state !== 'running') await this.context.resume()
+    if (!shouldStart()) return
     this.active = id
     this.node.port.postMessage({ type: 'start', id })
     this.stream.getAudioTracks().forEach(track => { track.enabled = true })
@@ -162,6 +166,7 @@ export class AudioCapture {
 
   async release(): Promise<void> {
     ++this.generation
+    ++this.processorGeneration
     this.preparation = null
     this.processorLoading = null
     this.active = null

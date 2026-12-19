@@ -14,9 +14,15 @@ app.whenReady().then(async () => {
     recording: false, shortcutReady: true, pendingRetryId: 'retry-test'
   }
   let retried = 0, dismissed = 0
+  const copied = []
+  state.history.push(
+    { ...state.history[0], id: 'old-draft', text: '已经输入。', draft: '旧版本保存的尾句', error: '豆包修订了已输出文字，请在历史中核对。', status: 'success', partial: true },
+    { ...state.history[0], id: 'revised', text: '完整修订结果与尾句。', error: undefined, status: 'success', savedOnly: true }
+  )
   ipcMain.handle('state:get', () => state)
   ipcMain.handle('live:retry', () => { retried++ })
   ipcMain.handle('live:dismiss', () => { dismissed++ })
+  ipcMain.handle('text:copy', (_event, text) => { copied.push(text) })
   ipcMain.handle('settings:save', (_event, next) => { state.settings = { ...state.settings, ...next }; return state })
   window = new BrowserWindow({ show: false, width: 1180, height: 780, webPreferences: { preload: join(__dirname, '../out/preload/index.mjs'), sandbox: false, backgroundThrottling: false } })
   await window.loadFile(join(__dirname, '../out/renderer/index.html'))
@@ -28,10 +34,15 @@ app.whenReady().then(async () => {
     const dismiss = document.querySelector('button[title="放弃"]');
     if (!retry || !dismiss) return 0;
     retry.click(); dismiss.click();
+    const draft = document.querySelector('.history-row__draft');
+    if (!draft || !draft.textContent.includes('旧版本保存的尾句')) return 0;
+    draft.open = true; draft.querySelector('button').click();
+    document.querySelector('button[title="复制完整识别结果"]').click();
     return document.querySelectorAll('.live-preview').length === 0 ? 2 : 0;
   })()`)
   await new Promise(resolve => setTimeout(resolve, 100))
   if (count !== 2 || retried !== 1 || dismissed !== 1) throw new Error('History retry actions failed')
+  if (copied.join('|') !== '旧版本保存的尾句|完整修订结果与尾句。') throw new Error('Old drafts and complete final text must be separately copyable')
   state.settings.uiLanguage = 'en'
   window.webContents.send('state:changed', state)
   await new Promise(resolve => setTimeout(resolve, 100))

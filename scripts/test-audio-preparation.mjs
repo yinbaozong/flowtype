@@ -66,4 +66,12 @@ assert.equal(requested, 3, 'recreate released resources after suspend')
 assert.deepEqual(started, ['first', 'second', 'on-demand', 'after-resume'])
 assert.deepEqual(finished, ['first', 'second', 'on-demand'])
 await capture.release()
+let releasePendingStart = false
+const canceled = capture.start('canceled', () => !releasePendingStart)
+releasePendingStart = true
+await canceled
+assert.ok(!started.includes('canceled'), 'release before microphone readiness must not start a late recording')
+await capture.standby()
+assert.equal(tracks.at(-1).readyState, 'ended')
+await capture.release()
 console.log('PASS microphone preparation: shared initialization, muted idle, warm consecutive starts, stale sample rejection, resource release/recreate')
